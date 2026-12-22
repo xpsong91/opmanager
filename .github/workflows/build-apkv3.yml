@@ -1,237 +1,487 @@
-name: Build OpenWrt APKv3
+name: Auto Build OpenWrt APKv3
 
 on:
   workflow_dispatch:
     inputs:
       target_arch:
-        description: 'Output of apk --print-arch on target router'
+        description: "OpenWrt apk --print-arch"
         required: true
-        default: 'aarch64_cortex-a53'
+        default: "aarch64_cortex-a53"
         type: string
+
+      force_build:
+        description: "Force rebuild existing release"
+        required: false
+        default: false
+        type: boolean
+
+  schedule:
+    - cron: "17 2 * * *"
 
 permissions:
   contents: write
 
+concurrency:
+  group: opmanager-apkv3
+  cancel-in-progress: false
+
 jobs:
-  build:
+
+  # ==========================================
+  # Job 1: Check upstream release
+  # ==========================================
+
+  check:
+    name: Check upstream version
     runs-on: ubuntu-24.04
 
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      needs_build: ${{ steps.check.outputs.needs_build }}
+      asset_url: ${{ steps.check.outputs.asset_url }}
+      asset_digest: ${{ steps.check.outputs.asset_digest }}
+
     steps:
-      - name: Checkout source
+
+      - name: Check latest upstream release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build || 'false' }}
+        run: |
+          set -euo pipefail
+
+          echo "===== Check upstream release ====="
+
+          gh api \
+            repos/TZYLXS/opmanager/releases/latest \
+            > release.json
+
+          VERSION=$(jq -r '.tag_name' release.json)
+
+          test -n "$VERSION"
+          test "$VERSION" != "null"
+
+          echo "Upstream version: $VERSION"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          echo "===== Find ARM64 IPK ====="
+
+          ASSET_URL=$(jq -r '
+            [
+              .assets[]
+              | select(
+                  .name
+                  | test(
+                      "^openwrt-manager-agent_.*_arm64\\.ipk$"
+                    )
+                )
+            ][0].browser_download_url // empty
+          ' release.json)
+
+          ASSET_DIGEST=$(jq -r '
+            [
+              .assets[]
+              | select(
+                  .name
+                  | test(
+                      "^openwrt-manager-agent_.*_arm64\\.ipk$"
+                    )
+                )
+            ][0].digest // empty
+          ' release.json)
+
+          if [ -z "$ASSET_URL" ]; then
+            echo "ERROR: ARM64 IPK not found"
+            exit 1
+          fi
+
+          echo "Asset: $ASSET_URL"
+
+          echo "asset_url=$ASSET_URL" >> "$GITHUB_OUTPUT"
+          echo "asset_digest=$ASSET_DIGEST" >> "$GITHUB_OUTPUT"
+
+          echo "===== Check existing release ====="
+
+          RELEASE_TAG="apkv3-$VERSION"
+
+          if [ "$FORCE_BUILD" = "true" ]; then
+
+            echo "Force rebuild enabled"
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+
+          elif gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            >/dev/null 2>&1; then
+
+            echo "Release already exists: $RELEASE_TAG"
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+
+          else
+
+            echo "New upstream version detected"
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+
+          fi
+
+  # ==========================================
+  # Job 2: Build and publish APKv3
+  # ==========================================
+
+  build:
+    name: Build and publish APKv3
+
+    needs: check
+
+    if: needs.check.outputs.needs_build == 'true'
+
+    runs-on: ubuntu-24.04
+
+    env:
+      TARGET_ARCH: ${{ inputs.target_arch || 'aarch64_cortex-a53' }}
+      UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
+
+    steps:
+
+      # ======================================
+      # Checkout upstream source
+      # ======================================
+
+      - name: Checkout upstream source
         uses: actions/checkout@v6
+        with:
+          repository: TZYLXS/opmanager
+          ref: ${{ needs.check.outputs.version }}
+          persist-credentials: false
+
+      # ======================================
+      # Setup Go
+      # ======================================
 
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.24'
+          go-version: "1.24"
           cache: false
 
-      - name: Install host utilities
+      # ======================================
+      # Install build tools
+      # ======================================
+
+      - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils file
+
+          sudo apt-get install -y \
+            binutils \
+            file \
+            jq \
+            curl
+
+      # ======================================
+      # Build ARM64 Agent
+      # ======================================
 
       - name: Build ARM64 binary
         working-directory: router-plugin/agent
+
         env:
           GOOS: linux
           GOARCH: arm64
-          CGO_ENABLED: '0'
+          CGO_ENABLED: "0"
+
         run: |
           set -eux
 
+          go version
+
+          go mod download
+
           go build \
             -trimpath \
-            -ldflags='-s -w' \
+            -ldflags="-s -w" \
             -o ../../openwrt-manager-agent \
             .
 
           file ../../openwrt-manager-agent
 
-      - name: Download original IPK
+          test -s ../../openwrt-manager-agent
+
+      # ======================================
+      # Download upstream IPK
+      # ======================================
+
+      - name: Download upstream ARM64 IPK
+        shell: bash
+
+        env:
+          ASSET_URL: ${{ needs.check.outputs.asset_url }}
+          ASSET_DIGEST: ${{ needs.check.outputs.asset_digest }}
+
         run: |
-          set -eux
+          set -euo pipefail
 
-          mkdir -p build/ipk build/root build/control output
+          mkdir -p \
+            build/ipk \
+            build/root \
+            build/control \
+            output
 
-          curl -fL --retry 3 \
-            https://github.com/TZYLXS/opmanager/releases/download/v1.9.0/openwrt-manager-agent_1.3.7_arm64.ipk \
+          echo "===== Download IPK ====="
+
+          curl -fL \
+            --retry 3 \
+            "$ASSET_URL" \
             -o build/original.ipk
 
-          echo 'bd5afc4e2ebf475307638acb19eeb16ad33aa4fdb767a3bea3bdf739f38b8451  build/original.ipk' \
-            | sha256sum -c -
+          test -s build/original.ipk
+
+          file build/original.ipk
+
+          echo "===== SHA256 ====="
+
+          sha256sum build/original.ipk
+
+          if [[ "$ASSET_DIGEST" == sha256:* ]]; then
+
+            EXPECTED="${ASSET_DIGEST#sha256:}"
+
+            echo "$EXPECTED  build/original.ipk" \
+              | sha256sum -c -
+
+          else
+
+            echo "No upstream SHA256 digest available"
+
+          fi
+
+      # ======================================
+      # Extract original IPK
+      # ======================================
 
       - name: Extract original package
         shell: bash
+
         run: |
           set -euo pipefail
 
           cd build/ipk
 
           if ar t ../original.ipk >/dev/null 2>&1; then
+
             ar x ../original.ipk
+
           else
+
             tar -xf ../original.ipk
+
           fi
 
-          DATA=$(find . -maxdepth 1 -name 'data.tar.*' -print -quit)
-          CONTROL=$(find . -maxdepth 1 -name 'control.tar.*' -print -quit)
+          DATA=$(find . \
+            -maxdepth 1 \
+            -name 'data.tar.*' \
+            -print -quit)
+
+          CONTROL=$(find . \
+            -maxdepth 1 \
+            -name 'control.tar.*' \
+            -print -quit)
 
           test -n "$DATA"
           test -n "$CONTROL"
 
           tar -xf "$DATA" -C ../root
+
           tar -xf "$CONTROL" -C ../control
 
           test -f ../control/control
 
+          echo "===== Original metadata ====="
+
           cat ../control/control
+
+      # ======================================
+      # Replace Agent binary
+      # ======================================
 
       - name: Replace agent binary
         run: |
           set -eux
 
-          test -f build/root/usr/bin/openwrt-manager-agent
+          test -f \
+            build/root/usr/bin/openwrt-manager-agent
 
           install -m 755 \
             openwrt-manager-agent \
             build/root/usr/bin/openwrt-manager-agent
 
-          test -f build/root/etc/init.d/openwrt_manager
+          test -f \
+            build/root/etc/init.d/openwrt_manager
 
-          chmod 755 build/root/etc/init.d/openwrt_manager
+          chmod 755 \
+            build/root/etc/init.d/openwrt_manager
 
-          file build/root/usr/bin/openwrt-manager-agent
+          file \
+            build/root/usr/bin/openwrt-manager-agent
 
-      - name: Build APKv3
+      # ======================================
+      # Prepare build script
+      # ======================================
+
+      - name: Prepare APKv3 build script
         shell: bash
-        env:
-          TARGET_ARCH: ${{ inputs.target_arch }}
+
         run: |
           set -euo pipefail
 
+          cat > build/build-apkv3.sh <<'SCRIPT'
+          #!/bin/sh
+
+          set -eu
+
+          echo "===== apk-tools ====="
+
+          apk --version
+
+          test -d /work/root
+          test -f /work/control/control
           test -n "$TARGET_ARCH"
 
-          mkdir -p build output
+          get_field() {
+            sed -n "s/^$1: *//p" \
+              /work/control/control | head -n 1
+          }
+
+          PKGNAME=$(get_field Package)
+          PKGVERSION=$(get_field Version)
+          PKGLICENSE=$(get_field License)
+          PKGDESC=$(get_field Description)
+
+          # Convert IPK revision to APK revision
+          PKGVERSION=$(printf "%s" "$PKGVERSION" |
+            sed -E "s/-([0-9]+)$/-r\1/")
+
+          test -n "$PKGNAME"
+          test -n "$PKGVERSION"
+
+          [ -n "$PKGLICENSE" ] || PKGLICENSE=unknown
+          [ -n "$PKGDESC" ] || PKGDESC="OpenWrt Manager"
+
+          echo "Package: $PKGNAME"
+          echo "Version: $PKGVERSION"
+          echo "Architecture: $TARGET_ARCH"
+
+          echo "===== Prepare metadata ====="
+
+          set -- \
+            --files /work/root \
+            --info "name:$PKGNAME" \
+            --info "version:$PKGVERSION" \
+            --info "arch:$TARGET_ARCH" \
+            --info "description:$PKGDESC" \
+            --info "license:$PKGLICENSE"
+
+          echo "===== Preserve installation scripts ====="
+
+          for mapping in \
+            preinst:pre-install \
+            postinst:post-install \
+            prerm:pre-deinstall \
+            postrm:post-deinstall
+          do
+
+            src=${mapping%%:*}
+            dst=${mapping#*:}
+
+            if [ -f "/work/control/$src" ]; then
+
+              set -- "$@" \
+                --script "$dst:/work/control/$src"
+
+            fi
+
+          done
+
+          echo "===== Build APKv3 ====="
+
+          apk mkpkg "$@" --stdout > /work/output.apk
+
+          test -s /work/output.apk
+
+          echo "===== Verify ADB ====="
+
+          od -An -tx1 -N4 /work/output.apk
+
+          apk adbdump /work/output.apk >/dev/null
+
+          echo "===== Build completed ====="
+          SCRIPT
+
+          chmod +x build/build-apkv3.sh
+
+      # ======================================
+      # Build APKv3
+      # ======================================
+
+      - name: Build APKv3
+        shell: bash
+
+        run: |
+          set -euo pipefail
 
           docker run --rm \
             -e TARGET_ARCH="$TARGET_ARCH" \
             -v "$PWD/build:/work" \
             -w /work \
-            alpine:3.23 sh -ec '
-
-              echo "===== APK tools ====="
-              apk --version
-
-              echo "===== Check source files ====="
-              test -d /work/root
-              test -f /work/control/control
-              test -w /work
-
-              echo "===== Read package metadata ====="
-
-              get_field() {
-                sed -n "s/^$1: *//p" /work/control/control | head -n 1
-              }
-
-              PKGNAME=$(get_field Package)
-              PKGVERSION=$(get_field Version)
-              PKGLICENSE=$(get_field License)
-              PKGDESC=$(get_field Description)
-              # Convert OpenWrt IPK revision to APK 
-              PKGVERSION=$(echo "$PKGVERSION" | sed -E "s/-([0-9]+)$/-r\1/")
-
-
-              test -n "$PKGNAME"
-              test -n "$PKGVERSION"
-
-              [ -n "$PKGLICENSE" ] || PKGLICENSE=unknown
-              [ -n "$PKGDESC" ] || PKGDESC="OpenWrt Manager Agent"
-
-              echo "Package: $PKGNAME"
-              echo "Version: $PKGVERSION"
-              echo "Architecture: $TARGET_ARCH"
-
-              echo "===== Prepare APK metadata ====="
-
-              set -- \
-                --files /work/root \
-                --info "name:$PKGNAME" \
-                --info "version:$PKGVERSION" \
-                --info "arch:$TARGET_ARCH" \
-                --info "description:$PKGDESC" \
-                --info "license:$PKGLICENSE"
-
-              echo "===== Preserve installation scripts ====="
-
-              for mapping in \
-                preinst:pre-install \
-                postinst:post-install \
-                prerm:pre-deinstall \
-                postrm:post-deinstall
-              do
-                src=${mapping%%:*}
-                dst=${mapping#*:}
-
-                if [ -f "/work/control/$src" ]; then
-                  set -- "$@" \
-                    --script "$dst:/work/control/$src"
-                fi
-              done
-
-              echo "===== Build APKv3 ====="
-
-              apk mkpkg "$@" --stdout > /work/output.apk
-
-              echo "===== Check generated APK ====="
-
-              test -s /work/output.apk
-
-              ls -lh /work/output.apk
-
-              od -An -tx1 -N4 /work/output.apk
-
-              apk adbdump /work/output.apk >/dev/null
-
-              echo "===== APKv3 build completed ====="
-            '
+            alpine:3.23 \
+            sh /work/build-apkv3.sh
 
           test -s build/output.apk
 
+      # ======================================
+      # Verify APKv3
+      # ======================================
+
       - name: Verify APKv3
         shell: bash
+
         run: |
           set -euxo pipefail
 
-          echo "===== Check output file ====="
+          echo "===== File ====="
 
           file build/output.apk
 
           ls -lh build/output.apk
 
-          echo "===== Check file header ====="
+          echo "===== Header ====="
 
           od -An -tx1 -N16 build/output.apk
 
-          MAGIC=$(od -An -tx1 -N3 build/output.apk | tr -d ' \n')
+          MAGIC=$(od -An -tx1 -N3 build/output.apk |
+            tr -d ' \n')
 
-          test "$MAGIC" = '414442'
+          test "$MAGIC" = "414442"
 
-          echo "===== Verify ADB structure ====="
-
-          docker run --rm \
-            -v "$PWD/build:/work" \
-            -w /work \
-            alpine:3.23 \
-            apk adbdump output.apk >/dev/null
-
-          echo "===== Verify package manifest ====="
+          echo "===== ADB verification ====="
 
           docker run --rm \
             -v "$PWD/build:/work" \
             -w /work \
             alpine:3.23 \
-            apk manifest --allow-untrusted output.apk >/dev/null
+            apk adbdump output.apk \
+            >/dev/null
+
+          echo "===== Manifest verification ====="
+
+          docker run --rm \
+            -v "$PWD/build:/work" \
+            -w /work \
+            alpine:3.23 \
+            apk manifest --allow-untrusted output.apk \
+            >/dev/null
 
           echo "===== SHA256 ====="
 
@@ -239,51 +489,77 @@ jobs:
 
           echo "===== APKv3 VERIFIED ====="
 
-      - name: Prepare output
+      # ======================================
+      # Prepare release files
+      # ======================================
+
+      - name: Prepare release files
         shell: bash
-        env:
-          TARGET_ARCH: ${{ inputs.target_arch }}
+
         run: |
           set -euo pipefail
 
           mkdir -p output
 
-          cp build/output.apk \
-            "output/openwrt-manager-agent-1.3.7_${TARGET_ARCH}.apk"
+          FILE="openwrt-manager-agent-${UPSTREAM_VERSION}_${TARGET_ARCH}.apk"
 
-          echo "===== APKv3 output ====="
+          cp build/output.apk "output/$FILE"
+
+          sha256sum output/*.apk > output/SHA256SUMS
+
+          echo "===== Release files ====="
 
           ls -lh output/
 
-          echo "===== SHA256 ====="
+          cat output/SHA256SUMS
 
-          sha256sum output/*.apk
+      # ======================================
+      # Upload artifact
+      # ======================================
 
-      - name: Upload APKv3
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: openwrt-manager-agent-apkv3
-          path: output/*.apk
+          path: output/
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      # ======================================
+      # Publish GitHub Release
+      # ======================================
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
+
         with:
-          tag_name: apkv3-${{ github.run_number }}
-          name: OpenWrt APKv3 Build ${{ github.run_number }}
+          tag_name: apkv3-${{ needs.check.outputs.version }}
+
+          name: OpenWrt APKv3 ${{ needs.check.outputs.version }}
+
           body: |
-            OpenWrt 25.12 APKv3 build
+            Automated APKv3 build from TZYLXS/opmanager.
 
-            Package: luci-app-openwrt-manager
-            Architecture: ${{ inputs.target_arch }}
-            Source: TZYLXS/opmanager
-            Format: APKv3
+            Upstream version: ${{ needs.check.outputs.version }}
+            Target architecture: ${{ env.TARGET_ARCH }}
+            Target system: OpenWrt 25.12
+            Package format: APKv3
 
-            This is an unsigned, experimental build.
-            Validate dependencies and installation scripts before use.
-          files: output/*.apk
+            Built from upstream Go source and ARM64 IPK files.
+
+            This package is unsigned and experimental.
+            Verify dependencies, configuration preservation,
+            installation scripts and runtime compatibility
+            before installing on production devices.
+
+          files: |
+            output/*.apk
+            output/SHA256SUMS
+
           fail_on_unmatched_files: true
+
           prerelease: true
+
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
