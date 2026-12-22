@@ -10,7 +10,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -265,3 +265,25 @@ jobs:
           name: openwrt-manager-agent-apkv3
           path: output/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: apkv3-${{ github.run_number }}
+          name: OpenWrt APKv3 Build ${{ github.run_number }}
+          body: |
+            OpenWrt 25.12 APKv3 build
+
+            Package: luci-app-openwrt-manager
+            Architecture: ${{ inputs.target_arch }}
+            Source: TZYLXS/opmanager
+            Format: APKv3
+
+            This is an unsigned, experimental build.
+            Validate dependencies and installation scripts before use.
+          files: output/*.apk
+          fail_on_unmatched_files: true
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
