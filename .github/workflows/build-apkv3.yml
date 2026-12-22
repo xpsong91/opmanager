@@ -134,7 +134,7 @@ jobs:
 
               apk mkpkg "$@"
 
-              apk adbdump /work/../output.apk \
+              apk adbdump /work/output.apk \
                 >/dev/null
             '
 
@@ -143,39 +143,53 @@ jobs:
         run: |
           set -euxo pipefail
 
+          FILE="build/output.apk"
+
           echo "===== Check output file ====="
-          ls -lh output.apk
-          file output.apk
+          ls -lh "$FILE"
+          file "$FILE"
 
           echo "===== Check file header ====="
-          od -An -tx1 -N16 output.apk
+          od -An -tx1 -N16 "$FILE"
 
           echo "===== Check APKv3 structure ====="
           docker run --rm \
-            -v "$PWD:/work" \
+            -v "$PWD/build:/work" \
             -w /work \
             alpine:3.23 \
             apk adbdump output.apk
 
           echo "===== Check package manifest ====="
           docker run --rm \
-            -v "$PWD:/work" \
+            -v "$PWD/build:/work" \
             -w /work \
             alpine:3.23 \
             apk manifest --allow-untrusted output.apk
 
           echo "===== SHA256 ====="
-          sha256sum output.apk
+          sha256sum "$FILE"
 
           echo "===== APKv3 VERIFIED ====="
 
-
+          
       - name: Prepare output
+        shell: bash
         env:
           TARGET_ARCH: ${{ inputs.target_arch }}
         run: |
-          cp output.apk \
+          set -euo pipefail
+
+          mkdir -p output
+
+          cp build/output.apk \
             "output/openwrt-manager-agent-1.3.7-r1_${TARGET_ARCH}.apk"
+
+          echo "===== APKv3 output ====="
+          ls -lh output/
+
+          echo "===== SHA256 ====="
+          sha256sum output/*.apk
+
 
       - name: Upload APKv3
         uses: actions/upload-artifact@v4
