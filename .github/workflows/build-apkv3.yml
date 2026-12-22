@@ -94,19 +94,32 @@ jobs:
           file build/root/usr/bin/openwrt-manager-agent
 
       - name: Build APKv3
+        shell: bash
         env:
           TARGET_ARCH: ${{ inputs.target_arch }}
         run: |
+          set -euxo pipefail
+
+          mkdir -p build output
+
           docker run --rm \
             -e TARGET_ARCH="$TARGET_ARCH" \
             -v "$PWD/build:/work" \
             -w /work \
             alpine:3.23 sh -ec '
+
               apk add --no-cache coreutils
 
+              echo "===== Check environment ====="
               apk --version
+              ls -la /work
+              ls -la /work/root
 
+              echo "===== Check target architecture ====="
               test -n "$TARGET_ARCH"
+              echo "$TARGET_ARCH"
+
+              echo "===== Prepare package metadata ====="
 
               set -- \
                 --files /work/root \
@@ -115,7 +128,7 @@ jobs:
                 --info arch:"$TARGET_ARCH" \
                 --info description:"OpenWrt Manager Agent" \
                 --info license:unknown \
-                --output /work/../output.apk
+                --output /work/output.apk
 
               for mapping in \
                 "preinst:pre-install" \
@@ -132,11 +145,15 @@ jobs:
                 fi
               done
 
+              echo "===== Build APKv3 ====="
               apk mkpkg "$@"
 
-              apk adbdump /work/output.apk \
-                >/dev/null
+              echo "===== Check generated file ====="
+              ls -lh /work/output.apk
             '
+
+          echo "===== Check host output ====="
+          ls -lh build/output.apk
 
       - name: Verify APKv3
         shell: bash
