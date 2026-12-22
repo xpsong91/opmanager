@@ -139,6 +139,36 @@ jobs:
             '
 
       - name: Verify APKv3
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          echo "===== Check output file ====="
+          ls -lh output.apk
+          file output.apk
+
+          echo "===== Check file header ====="
+          od -An -tx1 -N16 output.apk
+
+          echo "===== Check APKv3 structure ====="
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            alpine:3.23 \
+            apk adbdump output.apk
+
+          echo "===== Check package manifest ====="
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            alpine:3.23 \
+            apk manifest --allow-untrusted output.apk
+
+          echo "===== SHA256 ====="
+          sha256sum output.apk
+
+          echo "===== APKv3 VERIFIED ====="
+
         run: |
           set -e
 
