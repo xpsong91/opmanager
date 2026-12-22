@@ -1,104 +1,54 @@
-name: Build OpenWrt APKv3
+name: Build OpenWrt ARM64 Agent
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "router-plugin/agent/**"
+      - ".github/workflows/build-apkv3.yml"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-
-    container:
-      image: alpine:3.23
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Install dependencies
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build ARM64 Agent
+        working-directory: router-plugin/agent
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: "0"
         run: |
-          apk add --no-cache \
-            git \
-            bash \
-            curl \
-            jq \
-            fakeroot \
-            tar \
-            gzip \
-            coreutils \
-            xxd \
-            file
+          go version
+          go mod download
 
-      - name: Check apk-tools
+          go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o ../../openwrt-manager-agent \
+            .
+
+      - name: Verify binary
         run: |
-          apk --version
-          apk mkpkg --help
+          file openwrt-manager-agent
+          test -s openwrt-manager-agent
+          sha256sum openwrt-manager-agent
 
-      - name: Download converter
-        run: |
-          git clone --depth 1 \
-            https://github.com/rychly/openwrt-ipk2apk.git \
-            /tmp/converter
-
-          bash /tmp/converter/convert-apk-v2-to-v3.sh \
-            --check-deps
-
-      - name: Download original APK
-        shell: sh
-        run: |
-          mkdir -p /work /output
-
-          curl -fsSL \
-            https://api.github.com/repos/TZYLXS/opmanager/releases/latest \
-            -o /tmp/release.json
-
-          jq -r '
-            .assets[]
-            | select(.name | test("openwrt-manager-agent.*arm64.*\\.apk$"))
-            | .browser_download_url
-          ' /tmp/release.json | head -n 1 > /tmp/url.txt
-
-          URL="$(cat /tmp/url.txt)"
-
-          test -n "$URL"
-
-          curl -fL "$URL" \
-            -o /work/openwrt-manager-agent-arm64.apk
-
-          sha256sum /work/openwrt-manager-agent-arm64.apk
-
-      - name: Convert APKv2 to APKv3
-        shell: sh
-        run: |
-          cp /work/openwrt-manager-agent-arm64.apk \
-             /tmp/openwrt-manager-agent-arm64.apk
-
-          fakeroot bash \
-            /tmp/converter/convert-apk-v2-to-v3.sh \
-            /tmp/openwrt-manager-agent-arm64.apk
-
-          cp /tmp/openwrt-manager-agent-arm64.apk \
-             /output/openwrt-manager-agent-arm64-apkv3.apk
-
-      - name: Verify APKv3
-        shell: sh
-        run: |
-          FILE=/output/openwrt-manager-agent-arm64-apkv3.apk
-
-          od -An -tx1 -N4 "$FILE"
-
-          MAGIC="$(od -An -tx1 -N3 "$FILE" | tr -d ' \n')"
-          test "$MAGIC" = "414442"
-
-          apk adbdump "$FILE" > /tmp/adb.txt
-
-          apk manifest --allow-untrusted "$FILE" \
-            > /tmp/manifest.txt
-
-          echo "APKv3 format verification passed"
-
-      - name: Upload APK
+      - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-manager-agent-arm64-apkv3
-          path: /output/*.apk
+          name: openwrt-manager-agent-linux-arm64
+          path: openwrt-manager-agent
           if-no-files-found: error
